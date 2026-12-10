@@ -563,6 +563,44 @@ do
   -- Enable the following language servers
   --  Feel free to add/remove any LSPs that you want here. They will automatically be installed.
   --  See `:help lsp-config` for information about keys and how to configure
+  -- Read a setting from the nearest .vscode/settings.json upward from root_dir
+  local function find_vscode_setting(root_dir, key)
+    if not root_dir or root_dir == '' then return nil, nil end
+
+    for _, vscode_dir in ipairs(vim.fs.find('.vscode', { path = root_dir, upward = true, type = 'directory', limit = math.huge })) do
+      local settings_path = vim.fs.joinpath(vscode_dir, 'settings.json')
+      if vim.uv.fs_stat(settings_path) then
+        local ok_read, lines = pcall(vim.fn.readfile, settings_path)
+        if ok_read and lines then
+          local ok_json, parsed = pcall(vim.json.decode, table.concat(lines, '\n'))
+          if ok_json and type(parsed) == 'table' and parsed[key] ~= nil then return parsed[key], vim.fs.dirname(vscode_dir) end
+        end
+      end
+    end
+
+    return nil, nil
+  end
+
+  local function find_html_custom_data(root_dir)
+    local entries, project_root = find_vscode_setting(root_dir, 'html.customData')
+    if type(entries) ~= 'table' or not project_root then return {} end
+
+    local data_paths = {}
+    local seen = {}
+    for _, entry in ipairs(entries) do
+      if type(entry) == 'string' and entry ~= '' then
+        local resolved = vim.startswith(entry, '/') and entry or vim.fs.joinpath(project_root, entry)
+        local normalized = vim.fs.normalize(resolved)
+        if not seen[normalized] and vim.uv.fs_stat(normalized) then
+          seen[normalized] = true
+          table.insert(data_paths, normalized)
+        end
+      end
+    end
+
+    return data_paths
+  end
+
   ---@type table<string, vim.lsp.Config>
   local servers = {
     -- clangd = {},
@@ -577,11 +615,59 @@ do
     ts_ls = {},
     angularls = {},
     cssls = {},
-    css_variables = {},
+    css_variables = {
+      settings = {
+        cssVariables = {
+          lookupFiles = { '**/*.less', '**/*.scss', '**/*.sass', '**/*.css' },
+          blacklistFolders = {
+            '**/.angular',
+            '**/.cache',
+            '**/.DS_Store',
+            '**/.git',
+            '**/.hg',
+            '**/.next',
+            '**/.svn',
+            '**/bower_components',
+            '**/build',
+            '**/CVS',
+            '**/dist',
+            '**/node_modules',
+            '**/tests',
+            '**/tmp',
+          },
+        },
+      },
+      before_init = function(_, config)
+        local lookup_files = find_vscode_setting(config.root_dir, 'cssVariables.lookupFiles')
+        local blacklist_folders = find_vscode_setting(config.root_dir, 'cssVariables.blacklistFolders')
+        config.settings.cssVariables = config.settings.cssVariables or {}
+        if type(lookup_files) == 'table' then config.settings.cssVariables.lookupFiles = lookup_files end
+        if type(blacklist_folders) == 'table' then config.settings.cssVariables.blacklistFolders = blacklist_folders end
+      end,
+    },
     jsonls = {},
     stylua = {}, -- Used to format Lua code
     html = {
       filetypes = { 'html', 'htmlangular' },
+      before_init = function(init_params, config)
+        local data_paths = find_html_custom_data(config.root_dir)
+        if #data_paths > 0 then
+          init_params.initializationOptions = init_params.initializationOptions or {}
+          init_params.initializationOptions.dataPaths = data_paths
+        end
+      end,
+      handlers = {
+        ['html/customDataContent'] = function(_, params)
+          local uri = type(params) == 'table' and params[1] or params
+          local file_path = type(uri) == 'string' and uri:gsub('^file://', '') or ''
+          local fd = vim.uv.fs_open(file_path, 'r', 438)
+          if not fd then return nil, vim.lsp.rpc_response_error(vim.lsp.protocol.ErrorCodes.InternalError, 'Cannot open HTML custom data: ' .. file_path) end
+          local stat = vim.uv.fs_fstat(fd)
+          local content = (stat and stat.size > 0) and vim.uv.fs_read(fd, stat.size, 0) or ''
+          vim.uv.fs_close(fd)
+          return content, nil
+        end,
+      },
     },
 
     -- Special Lua Config, as recommended by neovim help docs
